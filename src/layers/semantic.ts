@@ -12,6 +12,7 @@ import { MemoryEntry, MemoryLayer, QueryOptions, QueryResult } from '../types.js
 import { getProjectPaths, ensureProjectDirectories } from '../utils/config.js';
 import { calculateDecay, scoreImportance } from '../utils/surprise.js';
 import { lshHash } from '../utils/hash.js';
+import { fileVersion, readJsonForUpdate, replaceFile, withDirectoryLock } from '../utils/shared-file.js';
 
 type UpdateFrequency = 'slow' | 'medium' | 'fast';
 
@@ -55,6 +56,7 @@ export class SemanticMemoryLayer extends BaseMemoryLayer {
   private patternsByType: Map<string, Set<string>> = new Map();
   private lshIndex: Map<string, Set<string>> = new Map(); // LSH signature -> pattern IDs
   private dataPath: string;
+  private loadedVersion: string | null = null; // version of the file that memory matches
 
   constructor(projectId?: string) {
     super(MemoryLayer.SEMANTIC, projectId);
@@ -79,32 +81,48 @@ export class SemanticMemoryLayer extends BaseMemoryLayer {
   private async loadFromDisk(): Promise<void> {
     if (fs.existsSync(this.dataPath)) {
       try {
-        const data = JSON.parse(fs.readFileSync(this.dataPath, 'utf-8'));
-        for (const pattern of data.patterns || []) {
-          pattern.lastUpdated = new Date(pattern.lastUpdated);
-          pattern.createdAt = new Date(pattern.createdAt);
-          this.patterns.set(pattern.id, pattern);
-          this.indexPattern(pattern);
-        }
+        const version = fileVersion(this.dataPath);
+        this.replacePatterns(JSON.parse(fs.readFileSync(this.dataPath, 'utf-8')));
+        this.loadedVersion = version;
       } catch (error) {
         console.warn('Failed to load semantic patterns:', error);
       }
     }
   }
 
-  private async saveToDisk(): Promise<void> {
-    const dir = path.dirname(this.dataPath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+  private replacePatterns(data: { patterns?: SemanticPattern[] } | null): void {
+    this.patterns.clear();
+    this.patternsByType.clear();
+    this.lshIndex.clear();
+    for (const pattern of data?.patterns || []) {
+      pattern.lastUpdated = new Date(pattern.lastUpdated);
+      pattern.createdAt = new Date(pattern.createdAt);
+      this.patterns.set(pattern.id, pattern);
+      this.indexPattern(pattern);
     }
+  }
 
+  /**
+   * Run a change against the current file, not against what this process last read
+   */
+  private updateOnDisk<T>(change: () => T): T {
+    return withDirectoryLock(path.dirname(this.dataPath), () => {
+      if (fileVersion(this.dataPath) !== this.loadedVersion) {
+        this.replacePatterns(readJsonForUpdate(this.dataPath));
+      }
+      return change();
+    });
+  }
+
+  private saveToDisk(): void {
     const data = {
       version: '1.0',
       savedAt: new Date().toISOString(),
       patterns: [...this.patterns.values()],
     };
 
-    fs.writeFileSync(this.dataPath, JSON.stringify(data, null, 2));
+    replaceFile(this.dataPath, JSON.stringify(data, null, 2));
+    this.loadedVersion = fileVersion(this.dataPath);
   }
 
   private indexPattern(pattern: SemanticPattern): void {
@@ -144,38 +162,40 @@ export class SemanticMemoryLayer extends BaseMemoryLayer {
     // Generate LSH signatures for similarity search
     const lshSignatures = lshHash(entry.content);
 
-    // Check for similar existing pattern (for updates vs new creation)
-    const similar = await this.findSimilar(entry.content, 0.8);
-    if (similar && this.canUpdate(similar)) {
-      // Update existing pattern instead of creating new
-      return await this.updatePattern(similar.id, entry.content, reasoningChain);
-    }
+    return this.updateOnDisk(() => {
+      // Check for similar existing pattern (for updates vs new creation)
+      const similar = this.findSimilar(entry.content, 0.8);
+      if (similar && this.canUpdate(similar)) {
+        // Update existing pattern instead of creating new
+        return this.updatePattern(similar.id, entry.content, reasoningChain);
+      }
 
-    const pattern: SemanticPattern = {
-      id,
-      content: entry.content,
-      frequency,
-      updateCount: 1,
-      lastUpdated: new Date(),
-      createdAt: new Date(),
-      reasoningChain,
-      patternType,
-      importance,
-      lshSignatures,
-    };
+      const pattern: SemanticPattern = {
+        id,
+        content: entry.content,
+        frequency,
+        updateCount: 1,
+        lastUpdated: new Date(),
+        createdAt: new Date(),
+        reasoningChain,
+        patternType,
+        importance,
+        lshSignatures,
+      };
 
-    this.patterns.set(id, pattern);
-    this.indexPattern(pattern);
-    await this.saveToDisk();
+      this.patterns.set(id, pattern);
+      this.indexPattern(pattern);
+      this.saveToDisk();
 
-    return this.patternToEntry(pattern);
+      return this.patternToEntry(pattern);
+    });
   }
 
-  private async updatePattern(
+  private updatePattern(
     id: string,
     newContent: string,
     newChain: string[]
-  ): Promise<MemoryEntry> {
+  ): MemoryEntry {
     const pattern = this.patterns.get(id)!;
 
     // Merge content (append new insights)
@@ -209,7 +229,7 @@ export class SemanticMemoryLayer extends BaseMemoryLayer {
       }
     }
 
-    await this.saveToDisk();
+    this.saveToDisk();
     return this.patternToEntry(pattern);
   }
 
@@ -281,7 +301,7 @@ export class SemanticMemoryLayer extends BaseMemoryLayer {
     return 'general';
   }
 
-  private async findSimilar(content: string, threshold: number): Promise<SemanticPattern | null> {
+  private findSimilar(content: string, threshold: number): SemanticPattern | null {
     const querySigs = new Set(lshHash(content));
     let bestMatch: SemanticPattern | null = null;
     let bestSimilarity = 0;
@@ -402,18 +422,20 @@ export class SemanticMemoryLayer extends BaseMemoryLayer {
   }
 
   async delete(id: string): Promise<boolean> {
-    const pattern = this.patterns.get(id);
-    if (!pattern) return false;
+    return this.updateOnDisk(() => {
+      const pattern = this.patterns.get(id);
+      if (!pattern) return false;
 
-    // Remove from indices
-    this.patternsByType.get(pattern.patternType)?.delete(id);
-    for (const sig of pattern.lshSignatures) {
-      this.lshIndex.get(sig)?.delete(id);
-    }
+      // Remove from indices
+      this.patternsByType.get(pattern.patternType)?.delete(id);
+      for (const sig of pattern.lshSignatures) {
+        this.lshIndex.get(sig)?.delete(id);
+      }
 
-    this.patterns.delete(id);
-    await this.saveToDisk();
-    return true;
+      this.patterns.delete(id);
+      this.saveToDisk();
+      return true;
+    });
   }
 
   async count(): Promise<number> {
@@ -466,7 +488,8 @@ export class SemanticMemoryLayer extends BaseMemoryLayer {
   }
 
   async close(): Promise<void> {
-    await this.saveToDisk();
+    // Every change is already on disk. Saving here would undo other processes' changes.
+    this.loadedVersion = null;
     this.patterns.clear();
     this.patternsByType.clear();
     this.lshIndex.clear();
