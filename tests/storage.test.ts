@@ -211,6 +211,7 @@ describe('Storage Module', () => {
       const mockStorage: IVectorStorage = {
         initialize: jest.fn(),
         insert: jest.fn(),
+        update: jest.fn(),
         search: jest.fn(),
         get: jest.fn(),
         getRecent: jest.fn(),

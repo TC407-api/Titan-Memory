@@ -4,6 +4,7 @@
  */
 
 import { MemoryEntry, MemoryLayer, QueryOptions, QueryResult } from '../types.js';
+import { UtilityFields } from '../utils/utility.js';
 
 export abstract class BaseMemoryLayer {
   protected layer: MemoryLayer;
@@ -46,6 +47,12 @@ export abstract class BaseMemoryLayer {
    * Delete a memory by ID
    */
   abstract delete(id: string): Promise<boolean>;
+
+  /**
+   * Set the feedback fields of a memory in place. Its ID, content and other metadata stay.
+   * Returns false if this layer does not hold the memory.
+   */
+  abstract updateUtility(id: string, utility: UtilityFields): Promise<boolean>;
 
   /**
    * Get memory count

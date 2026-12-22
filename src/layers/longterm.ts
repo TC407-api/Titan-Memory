@@ -9,6 +9,7 @@ import { BaseMemoryLayer } from './base.js';
 import { MemoryEntry, MemoryLayer, QueryOptions, QueryResult } from '../types.js';
 import { calculateSurprise, calculateMomentum, calculateDecay } from '../utils/surprise.js';
 import { getConfig, getProjectCollectionName } from '../utils/config.js';
+import { UtilityFields } from '../utils/utility.js';
 import { IVectorStorage, ZillizClient, VoyageReranker, createEmbeddingGenerator } from '../storage/index.js';
 
 export class LongTermMemoryLayer extends BaseMemoryLayer {
@@ -341,6 +342,29 @@ export class LongTermMemoryLayer extends BaseMemoryLayer {
     }
 
     return true;
+  }
+
+  /**
+   * Skips the surprise filter: that decides whether to add a memory, and must not decide
+   * whether to keep one.
+   */
+  async updateUtility(id: string, utility: UtilityFields): Promise<boolean> {
+    if (this.vectorStorage) {
+      const stored = await this.vectorStorage.get(id);
+      if (!stored) return false;
+      const timestamp = stored.metadata.timestamp || stored.metadata.lastAccessed;
+      await this.vectorStorage.update({
+        id,
+        content: stored.content,
+        layer: MemoryLayer.LONG_TERM,
+        timestamp: timestamp ? new Date(timestamp as string) : new Date(),
+        metadata: { ...stored.metadata, ...utility },
+      });
+    }
+
+    const cached = this.memoryCache.get(id);
+    if (cached) cached.metadata = { ...cached.metadata, ...utility };
+    return this.vectorStorage !== null || cached !== undefined;
   }
 
   async count(): Promise<number> {

@@ -61,6 +61,12 @@ export class SqliteCacheLayer implements IVectorStorage {
     }
   }
 
+  async update(entry: MemoryEntry): Promise<void> {
+    await this.inner.update(entry);
+    this.upsertCache(entry);
+    this.evictIfNeeded();
+  }
+
   async get(id: string): Promise<VectorSearchResult | null> {
     // Check cache first
     const cached = this.getFromCache(id);

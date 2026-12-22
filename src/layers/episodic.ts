@@ -12,6 +12,7 @@ import { MemoryEntry, MemoryLayer, QueryOptions, QueryResult, CompactionContext 
 import { getProjectPaths, ensureProjectDirectories } from '../utils/config.js';
 import { extractInsights, scoreImportance } from '../utils/surprise.js';
 import { lshHash } from '../utils/hash.js';
+import { UtilityFields } from '../utils/utility.js';
 
 interface EpisodeEntry {
   id: string;
@@ -22,6 +23,7 @@ interface EpisodeEntry {
   tags: string[];
   importance: number;
   source: 'auto' | 'manual' | 'compaction';
+  utility?: UtilityFields;
 }
 
 interface DailyLog {
@@ -345,6 +347,7 @@ Edit this file to add or remove curated memories.
           tags: r.entry.tags,
           importance: r.entry.importance,
           curated: r.date === 'curated',
+          ...(r.entry as EpisodeEntry).utility,
         },
       })),
       layer: MemoryLayer.EPISODIC,
@@ -387,6 +390,7 @@ Edit this file to add or remove curated memories.
         tags: entry.tags,
         importance: entry.importance,
         curated: false,
+        ...entry.utility,
       },
     }));
   }
@@ -532,6 +536,7 @@ Edit this file to add or remove curated memories.
             tags: entry.tags,
             importance: entry.importance,
             curated: false,
+            ...entry.utility,
           },
         };
       }
@@ -577,6 +582,16 @@ Edit this file to add or remove curated memories.
     // Index was stale, clean it up
     this.idIndex.delete(id);
     return false;
+  }
+
+  async updateUtility(id: string, utility: UtilityFields): Promise<boolean> {
+    const indexEntry = this.idIndex.get(id);
+    const entry = indexEntry && this.logs.get(indexEntry.date)?.entries[indexEntry.entryIndex];
+    if (!entry || entry.id !== id) return false;
+
+    entry.utility = utility;
+    await this.saveLog(indexEntry.date);
+    return true;
   }
 
   async count(): Promise<number> {

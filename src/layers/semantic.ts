@@ -12,6 +12,7 @@ import { MemoryEntry, MemoryLayer, QueryOptions, QueryResult } from '../types.js
 import { getProjectPaths, ensureProjectDirectories } from '../utils/config.js';
 import { calculateDecay, scoreImportance } from '../utils/surprise.js';
 import { lshHash } from '../utils/hash.js';
+import { UtilityFields } from '../utils/utility.js';
 
 type UpdateFrequency = 'slow' | 'medium' | 'fast';
 
@@ -26,6 +27,7 @@ interface SemanticPattern {
   patternType: string;
   importance: number;
   lshSignatures: string[];
+  utility?: UtilityFields;
 }
 
 /**
@@ -416,6 +418,15 @@ export class SemanticMemoryLayer extends BaseMemoryLayer {
     return true;
   }
 
+  async updateUtility(id: string, utility: UtilityFields): Promise<boolean> {
+    const pattern = this.patterns.get(id);
+    if (!pattern) return false;
+
+    pattern.utility = utility;
+    await this.saveToDisk();
+    return true;
+  }
+
   async count(): Promise<number> {
     return this.patterns.size;
   }
@@ -461,6 +472,7 @@ export class SemanticMemoryLayer extends BaseMemoryLayer {
         reasoningChain: pattern.reasoningChain,
         patternType: pattern.patternType,
         importance: pattern.importance,
+        ...pattern.utility,
       },
     };
   }

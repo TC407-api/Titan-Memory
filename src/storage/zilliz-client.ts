@@ -320,6 +320,38 @@ export class ZillizClient implements IVectorStorage {
   }
 
   /**
+   * Replace the row with the same ID in one request, so a failure leaves the old row.
+   */
+  async update(entry: MemoryEntry): Promise<void> {
+    const embedding = await this.embeddingGenerator.generateEmbedding(entry.content);
+
+    const resp = await fetch(`${this.uri}/v2/vectordb/entities/upsert`, {
+      method: 'POST',
+      headers: {
+        'Authorization': `Bearer ${this.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        collectionName: this.collection,
+        data: [{
+          id: entry.id,
+          content: entry.content,
+          embedding,
+          timestamp: entry.timestamp.toISOString(),
+          metadata: JSON.stringify(entry.metadata),
+        }],
+      }),
+    });
+    const data = await resp.json() as { code?: number; message?: string };
+    if (!resp.ok || (data.code !== undefined && data.code !== 0)) {
+      throw new Error(
+        `Zilliz upsert of ${entry.id} failed on collection '${this.collection}' ` +
+        `(HTTP ${resp.status}, code ${data.code ?? 'none'}): ${data.message ?? 'no message'}`
+      );
+    }
+  }
+
+  /**
    * Extract search hits from a Zilliz response body, failing loudly on a rejected query.
    *
    * Zilliz answers HTTP 200 even when it refuses the query — the failure is carried in the

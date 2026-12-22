@@ -39,6 +39,7 @@ import { scoreImportance, calculatePatternBoost } from './utils/surprise.js';
 import {
   UtilitySignal,
   applyFeedback,
+  getUtilityFields,
   getUtilityTracker,
   weightByUtility,
   shouldPruneByUtility,
@@ -1221,21 +1222,31 @@ export class TitanMemory {
     // Apply the feedback to the memory metadata
     const updatedMetadata = applyFeedback(memory.metadata, signal);
 
-    // Update the memory in its layer
-    // We need to find which layer it's in and update it
-    for (const [, layer] of this.layers) {
-      const existingMemory = await layer.get(id);
-      if (existingMemory) {
-        // Update the memory with new metadata
-        // First delete, then re-store with updated metadata
-        await layer.delete(id);
-        await layer.store({
-          content: existingMemory.content,
-          timestamp: existingMemory.timestamp,
-          metadata: updatedMetadata,
-        });
-        break;
+    // Update every copy in place. LONG_TERM goes first because it is the one that can fail
+    // (network): then no copy has changed yet, and the caller can retry.
+    const utility = getUtilityFields(updatedMetadata);
+    let updated = false;
+    try {
+      updated = await this.longTermLayer.updateUtility(id, utility);
+      for (const layer of this.layers.values()) {
+        if (layer !== this.longTermLayer && await layer.updateUtility(id, utility)) {
+          updated = true;
+        }
       }
+    } catch (error) {
+      tracker.undoFeedback(id, signal, sessionId);
+      throw error;
+    }
+
+    if (!updated) {
+      // Curated MEMORY.md lines can be read by ID but have no metadata
+      tracker.undoFeedback(id, signal, sessionId);
+      return {
+        success: false,
+        memoryId: id,
+        signal,
+        message: `Memory cannot hold feedback: ${id}`,
+      };
     }
 
     return {
