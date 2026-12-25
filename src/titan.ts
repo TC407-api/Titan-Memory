@@ -39,6 +39,7 @@ import { scoreImportance, calculatePatternBoost } from './utils/surprise.js';
 import {
   UtilitySignal,
   applyFeedback,
+  getUtilityFields,
   getUtilityTracker,
   weightByUtility,
   shouldPruneByUtility,
@@ -1234,21 +1235,39 @@ export class TitanMemory {
     // Apply the feedback to the memory metadata
     const updatedMetadata = applyFeedback(memory.metadata, signal);
 
-    // Update the memory in its layer
-    // We need to find which layer it's in and update it
-    for (const [, layer] of this.layers) {
-      const existingMemory = await layer.get(id);
-      if (existingMemory) {
-        // Update the memory with new metadata
-        // First delete, then re-store with updated metadata
-        await layer.delete(id);
-        await layer.store({
-          content: existingMemory.content,
-          timestamp: existingMemory.timestamp,
-          metadata: updatedMetadata,
-        });
-        break;
+    // Update every copy in place. LONG_TERM goes first because it is the likeliest to fail
+    // (network): then no copy has changed yet. If a later copy fails, the earlier ones are put
+    // back, so a retry does not count the same feedback twice.
+    const utility = getUtilityFields(updatedMetadata);
+    const previous = getUtilityFields(memory.metadata);
+    const done: { updateUtility(id: string, utility: typeof previous): Promise<boolean> }[] = [];
+    let updated = false;
+    try {
+      const others = [...this.layers.values()].filter((layer) => layer !== this.longTermLayer);
+      for (const layer of [this.longTermLayer, ...others]) {
+        if (await layer.updateUtility(id, utility)) {
+          updated = true;
+          done.push(layer);
+        }
       }
+    } catch (error) {
+      for (const layer of done) {
+        await layer.updateUtility(id, previous).catch((undoError) =>
+          console.warn(`[feedback] could not restore a copy of ${id}:`, undoError));
+      }
+      tracker.undoFeedback(id, signal, sessionId);
+      throw error;
+    }
+
+    if (!updated) {
+      // Curated MEMORY.md lines can be read by ID but have no metadata
+      tracker.undoFeedback(id, signal, sessionId);
+      return {
+        success: false,
+        memoryId: id,
+        signal,
+        message: `Memory cannot hold feedback: ${id}`,
+      };
     }
 
     return {

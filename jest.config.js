@@ -3,6 +3,8 @@ module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
   roots: ['<rootDir>/tests'],
+  // Tests must never reach the live memory store, whatever the shell has set.
+  setupFiles: ['<rootDir>/tests/no-live-credentials.js'],
   testMatch: ['**/*.test.ts'],
   // Run tests sequentially to avoid state pollution from parallel execution
   maxWorkers: 1,

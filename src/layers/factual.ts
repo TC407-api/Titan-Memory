@@ -11,6 +11,7 @@ import { BaseMemoryLayer } from './base.js';
 import { MemoryEntry, MemoryLayer, QueryOptions, QueryResult } from '../types.js';
 import { computeNgramHash, extractNgrams, createContentHash } from '../utils/hash.js';
 import { getConfig, getProjectPaths, ensureProjectDirectories } from '../utils/config.js';
+import { UtilityFields } from '../utils/utility.js';
 import { fileVersion, readJsonForUpdate, replaceFile, withDirectoryLock } from '../utils/shared-file.js';
 
 interface FactEntry {
@@ -288,6 +289,23 @@ export class FactualMemoryLayer extends BaseMemoryLayer {
 
       this.facts.delete(id);
       this.saveToDisk();
+      return true;
+    });
+  }
+
+  async updateUtility(id: string, utility: UtilityFields): Promise<boolean> {
+    return this.updateOnDisk(() => {
+      const fact = this.facts.get(id);
+      if (!fact) return false;
+
+      const previous = fact.metadata;
+      fact.metadata = { ...fact.metadata, ...utility };
+      try {
+        this.saveToDisk();
+      } catch (error) {
+        fact.metadata = previous;
+        throw error;
+      }
       return true;
     });
   }

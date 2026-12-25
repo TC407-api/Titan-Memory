@@ -12,6 +12,7 @@ import { MemoryEntry, MemoryLayer, QueryOptions, QueryResult, CompactionContext 
 import { getProjectPaths, ensureProjectDirectories } from '../utils/config.js';
 import { extractInsights, scoreImportance } from '../utils/surprise.js';
 import { lshHash } from '../utils/hash.js';
+import { UtilityFields } from '../utils/utility.js';
 import { fileVersion, readJsonForUpdate, replaceFile, withDirectoryLock } from '../utils/shared-file.js';
 
 interface EpisodeEntry {
@@ -23,6 +24,7 @@ interface EpisodeEntry {
   tags: string[];
   importance: number;
   source: 'auto' | 'manual' | 'compaction';
+  utility?: UtilityFields;
 }
 
 interface DailyLog {
@@ -369,6 +371,7 @@ Edit this file to add or remove curated memories.
           tags: r.entry.tags,
           importance: r.entry.importance,
           curated: r.date === 'curated',
+          ...(r.entry as EpisodeEntry).utility,
         },
       })),
       layer: MemoryLayer.EPISODIC,
@@ -411,6 +414,7 @@ Edit this file to add or remove curated memories.
         tags: entry.tags,
         importance: entry.importance,
         curated: false,
+        ...entry.utility,
       },
     }));
   }
@@ -568,6 +572,7 @@ Edit this file to add or remove curated memories.
             tags: entry.tags,
             importance: entry.importance,
             curated: false,
+            ...entry.utility,
           },
         };
       }
@@ -600,6 +605,27 @@ Edit this file to add or remove curated memories.
       }
 
       this.saveLog(date);
+      return true;
+    });
+  }
+
+  async updateUtility(id: string, utility: UtilityFields): Promise<boolean> {
+    const date = this.idIndex.get(id)?.date;
+    if (!date) return false;
+
+    return this.updateLog(date, () => {
+      const idx = this.idIndex.get(id)?.entryIndex;
+      const entry = idx === undefined ? undefined : this.logs.get(date)?.entries[idx];
+      if (!entry || entry.id !== id) return false; // Another process deleted it
+
+      const previous = entry.utility;
+      entry.utility = utility;
+      try {
+        this.saveLog(date);
+      } catch (error) {
+        entry.utility = previous;
+        throw error;
+      }
       return true;
     });
   }
