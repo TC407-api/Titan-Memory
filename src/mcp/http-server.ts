@@ -303,7 +303,11 @@ export async function startHttpServer(config: HttpServerConfig = {}): Promise<vo
   const app = createHttpApp(config);
 
   return new Promise((resolve, reject) => {
-    const server = app.listen(port, host, () => {
+    const server = app.listen(port, host);
+    // Express 5 also calls the listen callback on a bind error.
+    server.once('listening', () => {
+      process.on('SIGINT', cleanup);
+      process.on('SIGTERM', cleanup);
       console.error(`[titan-memory] HTTP server started on http://${host}:${port}`);
       console.error(`[titan-memory] MCP endpoint: http://${host}:${port}/mcp`);
       console.error(`[titan-memory] Discovery: http://${host}:${port}/.well-known/oauth-protected-resource`);
@@ -336,9 +340,6 @@ export async function startHttpServer(config: HttpServerConfig = {}): Promise<vo
         process.exit(0);
       });
     };
-
-    process.on('SIGINT', cleanup);
-    process.on('SIGTERM', cleanup);
   });
 }
 
