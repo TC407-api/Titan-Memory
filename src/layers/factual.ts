@@ -12,6 +12,7 @@ import { MemoryEntry, MemoryLayer, QueryOptions, QueryResult } from '../types.js
 import { computeNgramHash, extractNgrams, createContentHash } from '../utils/hash.js';
 import { getConfig, getProjectPaths, ensureProjectDirectories } from '../utils/config.js';
 import { UtilityFields } from '../utils/utility.js';
+import { fileVersion, readJsonForUpdate, replaceFile, withDirectoryLock } from '../utils/shared-file.js';
 
 interface FactEntry {
   id: string;
@@ -39,7 +40,7 @@ export class FactualMemoryLayer extends BaseMemoryLayer {
   private hashIndex: Map<number, HashEntry[]> = new Map();
   private tableSize: number;
   private dataPath: string;
-  private dirty: boolean = false;
+  private loadedVersion: string | null = null; // version of the file that memory matches
 
   constructor(projectId?: string) {
     super(MemoryLayer.FACTUAL, projectId);
@@ -63,87 +64,100 @@ export class FactualMemoryLayer extends BaseMemoryLayer {
   private async loadFromDisk(): Promise<void> {
     if (fs.existsSync(this.dataPath)) {
       try {
-        const data: FactsStore = JSON.parse(fs.readFileSync(this.dataPath, 'utf-8'));
-
-        for (const fact of data.facts) {
-          this.facts.set(fact.id, fact);
-          this.contentHashIndex.set(fact.contentHash, fact.id);
-        }
-
-        for (const [hashStr, entries] of Object.entries(data.hashIndex)) {
-          this.hashIndex.set(parseInt(hashStr), entries);
-        }
+        const version = fileVersion(this.dataPath);
+        this.replaceFacts(JSON.parse(fs.readFileSync(this.dataPath, 'utf-8')));
+        this.loadedVersion = version;
       } catch (error) {
         console.warn('Failed to load factual memory:', error);
       }
     }
   }
 
-  private async saveToDisk(): Promise<void> {
-    if (!this.dirty) return;
+  private replaceFacts(data: FactsStore | null): void {
+    this.facts.clear();
+    this.contentHashIndex.clear();
+    this.hashIndex.clear();
+    if (!data) return;
 
-    const dir = path.dirname(this.dataPath);
-    if (!fs.existsSync(dir)) {
-      fs.mkdirSync(dir, { recursive: true });
+    for (const fact of data.facts) {
+      this.facts.set(fact.id, fact);
+      this.contentHashIndex.set(fact.contentHash, fact.id);
     }
 
+    for (const [hashStr, entries] of Object.entries(data.hashIndex)) {
+      this.hashIndex.set(parseInt(hashStr), entries);
+    }
+  }
+
+  /**
+   * Run a change against the current file, not against what this process last read
+   */
+  private updateOnDisk<T>(change: () => T): T {
+    return withDirectoryLock(path.dirname(this.dataPath), () => {
+      if (fileVersion(this.dataPath) !== this.loadedVersion) {
+        this.replaceFacts(readJsonForUpdate<FactsStore>(this.dataPath));
+      }
+      return change();
+    });
+  }
+
+  private saveToDisk(): void {
     const store: FactsStore = {
       version: '1.0',
       facts: [...this.facts.values()],
       hashIndex: Object.fromEntries(this.hashIndex),
     };
 
-    fs.writeFileSync(this.dataPath, JSON.stringify(store, null, 2));
-    this.dirty = false;
+    replaceFile(this.dataPath, JSON.stringify(store, null, 2));
+    this.loadedVersion = fileVersion(this.dataPath);
   }
 
   async store(entry: Omit<MemoryEntry, 'id' | 'layer'> & { id?: string }): Promise<MemoryEntry> {
     const contentHash = createContentHash(entry.content);
 
-    // Check for duplicate content
-    const existingId = this.contentHashIndex.get(contentHash);
-    if (existingId) {
-      const existing = await this.get(existingId);
-      if (existing) return existing;
-    }
+    return this.updateOnDisk(() => {
+      // Check for duplicate content
+      const existingId = this.contentHashIndex.get(contentHash);
+      const existing = existingId ? this.facts.get(existingId) : undefined;
+      if (existing) return this.factToEntry(existing);
 
-    const id = entry.id || uuidv4();
-    const timestamp = entry.timestamp.toISOString();
+      const id = entry.id || uuidv4();
+      const timestamp = entry.timestamp.toISOString();
 
-    const factEntry: FactEntry = {
-      id,
-      content: entry.content,
-      contentHash,
-      timestamp,
-      metadata: entry.metadata || {},
-    };
+      const factEntry: FactEntry = {
+        id,
+        content: entry.content,
+        contentHash,
+        timestamp,
+        metadata: entry.metadata || {},
+      };
 
-    this.facts.set(id, factEntry);
-    this.contentHashIndex.set(contentHash, id);
+      this.facts.set(id, factEntry);
+      this.contentHashIndex.set(contentHash, id);
 
-    // Generate and index n-gram hashes
-    const ngrams1 = extractNgrams(entry.content, 1);
-    const ngrams2 = extractNgrams(entry.content, 2);
-    const ngrams3 = extractNgrams(entry.content, 3);
+      // Generate and index n-gram hashes
+      const ngrams1 = extractNgrams(entry.content, 1);
+      const ngrams2 = extractNgrams(entry.content, 2);
+      const ngrams3 = extractNgrams(entry.content, 3);
 
-    this.indexNgrams(ngrams1, 1, id);
-    this.indexNgrams(ngrams2, 2, id);
-    this.indexNgrams(ngrams3, 3, id);
+      this.indexNgrams(ngrams1, 1, id);
+      this.indexNgrams(ngrams2, 2, id);
+      this.indexNgrams(ngrams3, 3, id);
 
-    this.dirty = true;
-    await this.saveToDisk();
+      this.saveToDisk();
 
-    return {
-      id,
-      content: entry.content,
-      layer: MemoryLayer.FACTUAL,
-      timestamp: entry.timestamp,
-      metadata: {
-        ...entry.metadata,
-        hashKey: contentHash,
-        ngrams: [...ngrams1.map(n => n.join(' ')), ...ngrams2.map(n => n.join(' '))].slice(0, 10),
-      },
-    };
+      return {
+        id,
+        content: entry.content,
+        layer: MemoryLayer.FACTUAL,
+        timestamp: entry.timestamp,
+        metadata: {
+          ...entry.metadata,
+          hashKey: contentHash,
+          ngrams: [...ngrams1.map(n => n.join(' ')), ...ngrams2.map(n => n.join(' '))].slice(0, 10),
+        },
+      };
+    });
   }
 
   private indexNgrams(ngrams: string[][], nSize: number, factId: string): void {
@@ -244,8 +258,10 @@ export class FactualMemoryLayer extends BaseMemoryLayer {
 
   async get(id: string): Promise<MemoryEntry | null> {
     const fact = this.facts.get(id);
-    if (!fact) return null;
+    return fact ? this.factToEntry(fact) : null;
+  }
 
+  private factToEntry(fact: FactEntry): MemoryEntry {
     return {
       id: fact.id,
       content: fact.content,
@@ -256,35 +272,42 @@ export class FactualMemoryLayer extends BaseMemoryLayer {
   }
 
   async delete(id: string): Promise<boolean> {
-    const fact = this.facts.get(id);
-    if (!fact) return false;
+    return this.updateOnDisk(() => {
+      const fact = this.facts.get(id);
+      if (!fact) return false;
 
-    // Remove from content hash index
-    this.contentHashIndex.delete(fact.contentHash);
+      // Remove from content hash index
+      this.contentHashIndex.delete(fact.contentHash);
 
-    // Remove from hash index
-    for (const entries of this.hashIndex.values()) {
-      const idx = entries.findIndex(e => e.factId === id);
-      if (idx !== -1) {
-        entries.splice(idx, 1);
+      // Remove from hash index
+      for (const entries of this.hashIndex.values()) {
+        const idx = entries.findIndex(e => e.factId === id);
+        if (idx !== -1) {
+          entries.splice(idx, 1);
+        }
       }
-    }
 
-    this.facts.delete(id);
-    this.dirty = true;
-    await this.saveToDisk();
-
-    return true;
+      this.facts.delete(id);
+      this.saveToDisk();
+      return true;
+    });
   }
 
   async updateUtility(id: string, utility: UtilityFields): Promise<boolean> {
-    const fact = this.facts.get(id);
-    if (!fact) return false;
+    return this.updateOnDisk(() => {
+      const fact = this.facts.get(id);
+      if (!fact) return false;
 
-    fact.metadata = { ...fact.metadata, ...utility };
-    this.dirty = true;
-    await this.saveToDisk();
-    return true;
+      const previous = fact.metadata;
+      fact.metadata = { ...fact.metadata, ...utility };
+      try {
+        this.saveToDisk();
+      } catch (error) {
+        fact.metadata = previous;
+        throw error;
+      }
+      return true;
+    });
   }
 
   async count(): Promise<number> {
@@ -314,7 +337,8 @@ export class FactualMemoryLayer extends BaseMemoryLayer {
   }
 
   async close(): Promise<void> {
-    await this.saveToDisk();
+    // Every change is already on disk
+    this.loadedVersion = null;
     this.facts.clear();
     this.contentHashIndex.clear();
     this.hashIndex.clear();

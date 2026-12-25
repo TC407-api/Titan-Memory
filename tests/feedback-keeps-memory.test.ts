@@ -108,6 +108,36 @@ describe('recordFeedback', () => {
     expect((await titan.recordFeedback(id, 'helpful', 's1')).success).toBe(true);
     expect(storage.rows.get(id)?.metadata.helpfulCount).toBe(1);
   });
+
+  it.each([MemoryLayer.FACTUAL, MemoryLayer.SEMANTIC, MemoryLayer.EPISODIC])(
+    'counts feedback once when the local save in layer %i fails after the mirror was updated', async (layer) => {
+      const { id } = await titan.addToLayer(layer, 'Rack nine uses the grey cable');
+      const target = (titan as unknown as { layers: Map<MemoryLayer, object> }).layers.get(layer) as { saveToDisk(): void; saveLog(): void };
+      const save = layer === MemoryLayer.EPISODIC ? 'saveLog' : 'saveToDisk';
+      const failing = jest.spyOn(target, save).mockImplementationOnce(() => { throw new Error('ENOSPC'); });
+
+      await expect(titan.recordFeedback(id, 'helpful', 's1')).rejects.toThrow(/ENOSPC/);
+      expect(storage.rows.get(id)?.metadata.helpfulCount ?? 0).toBe(0);
+      failing.mockRestore();
+
+      expect((await titan.recordFeedback(id, 'helpful', 's1')).success).toBe(true);
+      expect(storage.rows.get(id)?.metadata.helpfulCount ?? 1).toBe(1);
+      await titan.close();
+      titan = await open();
+      expect((await titan.get(id))?.metadata.helpfulCount).toBe(1);
+    });
+
+  it('keeps feedback and another process\'s write to the same file', async () => {
+    const { id } = await titan.addToLayer(MemoryLayer.FACTUAL, 'Rack nine uses the grey cable');
+    const other = await open();
+    const added = await other.addToLayer(MemoryLayer.FACTUAL, 'Rack ten uses the blue cable');
+    await titan.recordFeedback(id, 'helpful');
+    await other.close();
+    await titan.close();
+    titan = await open();
+    expect((await titan.get(id))?.metadata.helpfulCount).toBe(1);
+    expect((await titan.get(added.id))?.content).toBe('Rack ten uses the blue cable');
+  });
 });
 
 describe('ZillizClient.update()', () => {

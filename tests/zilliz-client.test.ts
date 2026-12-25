@@ -168,12 +168,19 @@ describe('ZillizClient.insert()', () => {
     expect(meta.projectId).toBe('proj-1');
   });
 
-  it('should not throw when Zilliz returns a non-zero insert code', async () => {
-    fetchMock.mockResolvedValueOnce(mockResponse({ code: 1, message: 'insert failed' }));
+  it('should reject when Zilliz answers HTTP 200 with a non-zero insert code', async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ code: 1100, message: 'exceeds max length' }));
 
     const client = new ZillizClient(BASE_CONFIG);
-    // Non-zero code triggers a console.warn — should not reject
-    await expect(client.insert(makeEntry())).resolves.not.toThrow();
+    // The memory was not stored: resolving here is silent data loss
+    await expect(client.insert(makeEntry())).rejects.toThrow(/code 1100.*exceeds max length/);
+  });
+
+  it('should reject when the insert gets an HTTP error', async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ message: 'unavailable' }, false, 503));
+
+    const client = new ZillizClient(BASE_CONFIG);
+    await expect(client.insert(makeEntry())).rejects.toThrow(/HTTP 503/);
   });
 
   it('should send Authorization header with Bearer token', async () => {
@@ -487,6 +494,15 @@ describe('ZillizClient.delete()', () => {
 
   it('should return false when HTTP response is not ok', async () => {
     fetchMock.mockResolvedValueOnce(mockResponse({ code: 1 }, false, 500));
+
+    const client = new ZillizClient(BASE_CONFIG);
+    const result = await client.delete('550e8400-e29b-41d4-a716-446655440000');
+
+    expect(result).toBe(false);
+  });
+
+  it('should return false when Zilliz refuses the delete with HTTP 200 and a non-zero code', async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ code: 1100, message: 'refused' }, true));
 
     const client = new ZillizClient(BASE_CONFIG);
     const result = await client.delete('550e8400-e29b-41d4-a716-446655440000');
