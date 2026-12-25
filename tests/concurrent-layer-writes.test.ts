@@ -31,6 +31,28 @@ afterEach(() => {
 
 const today = () => new Date().toISOString().split('T')[0];
 
+describe('daily summary dates', () => {
+  it('ignores invalid dates before accessing a log', async () => {
+    const layer = new EpisodicMemoryLayer();
+    await layer.initialize();
+    const folder = path.join(dir, 'episodic');
+    const invalidLog = path.join(folder, '2026-02-29.json');
+    const original = '{"entries":[]}';
+    fs.writeFileSync(invalidLog, original);
+    for (const date of ['not-a-date', '2026-02-29', '2026/12/25', '2026-12-25T12:00:00Z']) {
+      expect(await layer.generateDailySummary(date)).toBe('');
+    }
+    expect(fs.readFileSync(invalidLog, 'utf8')).toBe(original);
+  });
+
+  it('still summarizes a stored day', async () => {
+    const layer = new EpisodicMemoryLayer();
+    await layer.initialize();
+    await layer.store(entry(ONE));
+    expect(await layer.generateDailySummary(today())).toContain('Total entries: 1');
+  });
+});
+
 describe.each([
   ['semantic', () => new SemanticMemoryLayer(), () => path.join(dir, 'semantic', 'patterns.json')],
   ['factual', () => new FactualMemoryLayer(), () => path.join(dir, 'factual', 'facts.json')],

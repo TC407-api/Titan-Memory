@@ -493,6 +493,10 @@ Edit this file to add or remove curated memories.
    * Generate daily summary
    */
   async generateDailySummary(date: string): Promise<string> {
+    // Only a calendar day can name a log. Reject other input before resolving any file.
+    if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return '';
+    const day = new Date(date);
+    if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== date) return '';
     return this.updateLog(date, () => this.writeDailySummary(date));
   }
 
