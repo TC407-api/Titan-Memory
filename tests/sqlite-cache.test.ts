@@ -33,6 +33,7 @@ function makeMockStorage(): jest.Mocked<IVectorStorage> {
   return {
     initialize: jest.fn().mockResolvedValue(undefined),
     insert: jest.fn().mockResolvedValue(undefined),
+    update: jest.fn(),
     search: jest.fn().mockResolvedValue([]),
     hybridSearch: jest.fn().mockResolvedValue([]),
     isHybridSearchEnabled: jest.fn().mockReturnValue(true),

@@ -12,6 +12,8 @@ import { MemoryEntry, MemoryLayer, QueryOptions, QueryResult, CompactionContext 
 import { getProjectPaths, ensureProjectDirectories } from '../utils/config.js';
 import { extractInsights, scoreImportance } from '../utils/surprise.js';
 import { lshHash } from '../utils/hash.js';
+import { UtilityFields } from '../utils/utility.js';
+import { fileVersion, readJsonForUpdate, replaceFile, withDirectoryLock } from '../utils/shared-file.js';
 
 interface EpisodeEntry {
   id: string;
@@ -22,6 +24,7 @@ interface EpisodeEntry {
   tags: string[];
   importance: number;
   source: 'auto' | 'manual' | 'compaction';
+  utility?: UtilityFields;
 }
 
 interface DailyLog {
@@ -35,6 +38,7 @@ export class EpisodicMemoryLayer extends BaseMemoryLayer {
   private curatedMemory: string[] = []; // Lines from MEMORY.md
   private indexedContent: Map<string, string[]> = new Map(); // id -> LSH sigs
   private idIndex: Map<string, { date: string; entryIndex: number }> = new Map(); // O(1) id lookup
+  private loadedVersions: Map<string, string | null> = new Map(); // date -> file version that memory matches
   private episodicDir: string;
   private memoryMdPath: string;
 
@@ -73,31 +77,52 @@ export class EpisodicMemoryLayer extends BaseMemoryLayer {
       if (file.endsWith('.json')) {
         try {
           const filePath = path.join(this.episodicDir, file);
-          const data = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
           const date = file.replace('.json', '');
-
-          const log: DailyLog = {
-            date,
-            entries: (data.entries || []).map((e: Record<string, unknown>) => ({
-              ...e,
-              timestamp: new Date(e.timestamp as string),
-            })),
-            summary: data.summary,
-          };
-
-          this.logs.set(date, log);
-
-          // Index entries for search and O(1) id lookup
-          for (let i = 0; i < log.entries.length; i++) {
-            const entry = log.entries[i];
-            this.indexedContent.set(entry.id, lshHash(entry.content));
-            this.idIndex.set(entry.id, { date, entryIndex: i });
-          }
+          const version = fileVersion(filePath);
+          this.replaceLog(date, JSON.parse(fs.readFileSync(filePath, 'utf-8')));
+          this.loadedVersions.set(date, version);
         } catch (error) {
           console.warn(`Failed to load log ${file}:`, error);
         }
       }
     }
+  }
+
+  /**
+   * Replace the in-memory log of one date, and its indexes, with the content of its file
+   */
+  private replaceLog(date: string, data: Partial<DailyLog> | null): void {
+    const entries = (data?.entries || []).map(e => ({ ...e, timestamp: new Date(e.timestamp) }));
+
+    for (const old of this.logs.get(date)?.entries || []) {
+      this.indexedContent.delete(old.id);
+      this.idIndex.delete(old.id);
+    }
+
+    if (data) {
+      this.logs.set(date, { date, entries, summary: data.summary });
+    } else {
+      this.logs.delete(date);
+    }
+
+    // Index entries for search and O(1) id lookup
+    entries.forEach((entry, entryIndex) => {
+      this.indexedContent.set(entry.id, lshHash(entry.content));
+      this.idIndex.set(entry.id, { date, entryIndex });
+    });
+  }
+
+  /**
+   * Run a change against the current file of a date, not against what this process last read
+   */
+  private updateLog<T>(date: string, change: () => T): T {
+    return withDirectoryLock(this.episodicDir, () => {
+      const filePath = path.join(this.episodicDir, `${date}.json`);
+      if (fileVersion(filePath) !== (this.loadedVersions.get(date) ?? null)) {
+        this.replaceLog(date, readJsonForUpdate<DailyLog>(filePath));
+      }
+      return change();
+    });
   }
 
   private async loadCuratedMemory(): Promise<void> {
@@ -143,12 +168,13 @@ Edit this file to add or remove curated memories.
     this.curatedMemory = [];
   }
 
-  private async saveLog(date: string): Promise<void> {
+  private saveLog(date: string): void {
     const log = this.logs.get(date);
     if (!log) return;
 
     const filePath = path.join(this.episodicDir, `${date}.json`);
-    fs.writeFileSync(filePath, JSON.stringify(log, null, 2));
+    replaceFile(filePath, JSON.stringify(log, null, 2));
+    this.loadedVersions.set(date, fileVersion(filePath));
   }
 
   private getDateString(date: Date = new Date()): string {
@@ -158,12 +184,6 @@ Edit this file to add or remove curated memories.
   async store(entry: Omit<MemoryEntry, 'id' | 'layer'> & { id?: string }): Promise<MemoryEntry> {
     const id = entry.id || uuidv4();
     const date = this.getDateString(entry.timestamp);
-
-    // Get or create today's log
-    if (!this.logs.has(date)) {
-      this.logs.set(date, { date, entries: [] });
-    }
-    const log = this.logs.get(date)!;
 
     const episode: EpisodeEntry = {
       id,
@@ -176,14 +196,20 @@ Edit this file to add or remove curated memories.
       source: (entry.metadata?.source as 'auto' | 'manual' | 'compaction') || 'auto',
     };
 
-    log.entries.push(episode);
+    this.updateLog(date, () => {
+      // Get or create today's log
+      if (!this.logs.has(date)) {
+        this.logs.set(date, { date, entries: [] });
+      }
+      const log = this.logs.get(date)!;
+      log.entries.push(episode);
 
-    // Index for search and O(1) id lookup
-    this.indexedContent.set(id, lshHash(entry.content));
-    this.idIndex.set(id, { date, entryIndex: log.entries.length - 1 });
+      // Index for search and O(1) id lookup
+      this.indexedContent.set(id, lshHash(entry.content));
+      this.idIndex.set(id, { date, entryIndex: log.entries.length - 1 });
 
-    // Save to disk
-    await this.saveLog(date);
+      this.saveLog(date);
+    });
 
     return {
       id,
@@ -345,6 +371,7 @@ Edit this file to add or remove curated memories.
           tags: r.entry.tags,
           importance: r.entry.importance,
           curated: r.date === 'curated',
+          ...(r.entry as EpisodeEntry).utility,
         },
       })),
       layer: MemoryLayer.EPISODIC,
@@ -387,6 +414,7 @@ Edit this file to add or remove curated memories.
         tags: entry.tags,
         importance: entry.importance,
         curated: false,
+        ...entry.utility,
       },
     }));
   }
@@ -403,6 +431,10 @@ Edit this file to add or remove curated memories.
    * Includes duplicate detection to prevent repeated entries
    */
   async addToCurated(content: string, section?: string): Promise<void> {
+    withDirectoryLock(path.dirname(this.memoryMdPath), () => this.writeCurated(content, section));
+  }
+
+  private writeCurated(content: string, section?: string): void {
     let memoryMd = fs.readFileSync(this.memoryMdPath, 'utf-8');
 
     // Duplicate detection: check if this exact content already exists
@@ -453,7 +485,7 @@ Edit this file to add or remove curated memories.
       memoryMd = memoryMd.trimEnd() + `\n\n## ${targetSection}\n\n- ${content}\n`;
     }
 
-    fs.writeFileSync(this.memoryMdPath, memoryMd);
+    replaceFile(this.memoryMdPath, memoryMd);
 
     // Only add to in-memory cache if not already there
     if (!this.curatedMemory.includes(content)) {
@@ -465,6 +497,14 @@ Edit this file to add or remove curated memories.
    * Generate daily summary
    */
   async generateDailySummary(date: string): Promise<string> {
+    // Only a calendar day can name a log. Reject other input before resolving any file.
+    if (typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) return '';
+    const day = new Date(date);
+    if (!Number.isFinite(day.getTime()) || day.toISOString().slice(0, 10) !== date) return '';
+    return this.updateLog(date, () => this.writeDailySummary(date));
+  }
+
+  private writeDailySummary(date: string): string {
     const log = this.logs.get(date);
     if (!log) return '';
 
@@ -493,7 +533,7 @@ Edit this file to add or remove curated memories.
 
     // Save summary to log
     log.summary = summary;
-    await this.saveLog(date);
+    this.saveLog(date);
 
     return summary;
   }
@@ -532,6 +572,7 @@ Edit this file to add or remove curated memories.
             tags: entry.tags,
             importance: entry.importance,
             curated: false,
+            ...entry.utility,
           },
         };
       }
@@ -541,23 +582,17 @@ Edit this file to add or remove curated memories.
   }
 
   async delete(id: string): Promise<boolean> {
-    // Use O(1) index lookup to find the entry
-    const indexEntry = this.idIndex.get(id);
-    if (!indexEntry) {
-      return false;
-    }
+    // The date of an entry never changes, so the index is enough to find its file
+    const date = this.idIndex.get(id)?.date;
+    if (!date) return false;
 
-    const log = this.logs.get(indexEntry.date);
-    if (!log) {
-      // Clean up stale index entry
-      this.idIndex.delete(id);
-      this.indexedContent.delete(id);
-      return false;
-    }
+    return this.updateLog(date, () => {
+      const log = this.logs.get(date);
+      const idx = this.idIndex.get(id)?.entryIndex;
+      if (!log || idx === undefined || log.entries[idx]?.id !== id) {
+        return false; // Another process deleted it
+      }
 
-    const idx = indexEntry.entryIndex;
-    if (idx >= 0 && idx < log.entries.length && log.entries[idx]?.id === id) {
-      // Remove the entry
       log.entries.splice(idx, 1);
 
       // Clean up indexes for this entry
@@ -566,17 +601,33 @@ Edit this file to add or remove curated memories.
 
       // Update indices of all entries that shifted
       for (let i = idx; i < log.entries.length; i++) {
-        const shiftedEntry = log.entries[i];
-        this.idIndex.set(shiftedEntry.id, { date: indexEntry.date, entryIndex: i });
+        this.idIndex.set(log.entries[i].id, { date, entryIndex: i });
       }
 
-      await this.saveLog(indexEntry.date);
+      this.saveLog(date);
       return true;
-    }
+    });
+  }
 
-    // Index was stale, clean it up
-    this.idIndex.delete(id);
-    return false;
+  async updateUtility(id: string, utility: UtilityFields): Promise<boolean> {
+    const date = this.idIndex.get(id)?.date;
+    if (!date) return false;
+
+    return this.updateLog(date, () => {
+      const idx = this.idIndex.get(id)?.entryIndex;
+      const entry = idx === undefined ? undefined : this.logs.get(date)?.entries[idx];
+      if (!entry || entry.id !== id) return false; // Another process deleted it
+
+      const previous = entry.utility;
+      entry.utility = utility;
+      try {
+        this.saveLog(date);
+      } catch (error) {
+        entry.utility = previous;
+        throw error;
+      }
+      return true;
+    });
   }
 
   async count(): Promise<number> {
@@ -595,10 +646,8 @@ Edit this file to add or remove curated memories.
   }
 
   async close(): Promise<void> {
-    // Save all logs
-    for (const date of this.logs.keys()) {
-      await this.saveLog(date);
-    }
+    // Every change is already on disk. Saving here would undo other processes' changes.
+    this.loadedVersions.clear();
     this.logs.clear();
     this.curatedMemory = [];
     this.indexedContent.clear();

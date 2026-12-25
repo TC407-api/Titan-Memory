@@ -58,6 +58,12 @@ export interface IVectorStorage {
   insert(entry: MemoryEntry): Promise<void>;
 
   /**
+   * Replace a stored entry that has the same ID. Rejects if the entry was not replaced; the
+   * stored one must then still be there.
+   */
+  update(entry: MemoryEntry): Promise<void>;
+
+  /**
    * Search for similar entries using semantic similarity
    */
   search(query: string, limit: number): Promise<VectorSearchResult[]>;

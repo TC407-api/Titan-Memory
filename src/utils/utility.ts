@@ -24,6 +24,19 @@ export interface UtilityStats {
 }
 
 /**
+ * The metadata fields that feedback changes
+ */
+export type UtilityFields = Partial<Pick<
+  MemoryMetadata,
+  'helpfulCount' | 'harmfulCount' | 'lastHelpful' | 'lastHarmful' | 'utilityScore'
+>>;
+
+export function getUtilityFields(metadata: MemoryMetadata): UtilityFields {
+  const { helpfulCount, harmfulCount, lastHelpful, lastHarmful, utilityScore } = metadata;
+  return { helpfulCount, harmfulCount, lastHelpful, lastHarmful, utilityScore };
+}
+
+/**
  * Calculate utility score from helpful/harmful counts
  * Returns 0.5 if no interactions (neutral), otherwise helpful/(helpful+harmful)
  */
@@ -167,6 +180,20 @@ export class UtilityTracker {
     });
 
     return true;
+  }
+
+  /**
+   * Take back the latest matching feedback, for when it could not be saved.
+   * Without this, a retry in the same session is refused as a duplicate.
+   */
+  undoFeedback(memoryId: string, signal: UtilitySignal, sessionId?: string): void {
+    if (sessionId) {
+      this.sessionFeedback.get(sessionId)?.delete(`${sessionId}-${memoryId}-${signal}`);
+    }
+    const index = this.feedbackHistory
+      .map(f => f.memoryId === memoryId && f.signal === signal && f.sessionId === sessionId)
+      .lastIndexOf(true);
+    if (index !== -1) this.feedbackHistory.splice(index, 1);
   }
 
   /**
