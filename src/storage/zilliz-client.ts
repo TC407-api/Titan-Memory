@@ -313,9 +313,22 @@ export class ZillizClient implements IVectorStorage {
         }],
       }),
     });
-    const data = await resp.json() as { code: number; message?: string };
-    if (data.code !== 0) {
-      console.warn(`Zilliz insert failed for ${entry.id}: ${data.message}`);
+    // A refused insert (content or metadata over the VarChar limit, quota, bad token) comes
+    // back as HTTP 200 with a non-zero `code`. Throw, so that the caller cannot report a
+    // memory as stored when it was not.
+    this.assertAccepted(resp, await resp.json() as ZillizSearchResponse, `insert of ${entry.id}`);
+  }
+
+  /**
+   * Throw when Zilliz refused a request. `code` absent is treated as success, as in
+   * extractSearchHits.
+   */
+  private assertAccepted(resp: Response, body: ZillizSearchResponse, operation: string): void {
+    if (resp.ok === false || (body.code !== undefined && body.code !== 0)) {
+      throw new Error(
+        `Zilliz ${operation} failed on collection '${this.collection}' ` +
+        `(HTTP ${resp.status}, code ${body.code ?? 'none'}): ${body.message ?? 'no message'}`
+      );
     }
   }
 
@@ -566,7 +579,14 @@ export class ZillizClient implements IVectorStorage {
       }),
     });
 
-    return response.ok;
+    // HTTP 200 with a non-zero `code` means Zilliz refused, and the memory is still there.
+    try {
+      this.assertAccepted(response, await response.json() as ZillizSearchResponse, `delete of ${id}`);
+      return true;
+    } catch (error) {
+      console.warn(error instanceof Error ? error.message : String(error));
+      return false;
+    }
   }
 
   async count(): Promise<number> {

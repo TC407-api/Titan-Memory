@@ -651,8 +651,9 @@ export class TitanMemory {
       if (layerId !== decision.priority) {
         try {
           await this.layers.get(layerId)!.store(entry);
-        } catch {
-          // Secondary storage failures are acceptable
+        } catch (error) {
+          // The primary copy exists, so the add succeeds, but the caller is told
+          this.noteFailedLayer(result, layerId, error);
         }
       }
     }
@@ -757,13 +758,25 @@ export class TitanMemory {
             timestamp: new Date(),
             metadata: { ...(metadata || {}), originalLayer: layer },
           });
-        } catch {
-          // Mirror failure is non-blocking
+        } catch (error) {
+          // Mirror failure is non-blocking, but the caller is told
+          this.noteFailedLayer(result, MemoryLayer.LONG_TERM, error);
         }
       }
     }
 
     return result;
+  }
+
+  /**
+   * Record on the returned entry that a further copy of the memory was not stored.
+   * Without the LONG_TERM copy a memory is missing from vector recall.
+   */
+  private noteFailedLayer(result: MemoryEntry, layer: MemoryLayer, error: unknown): void {
+    const message = error instanceof Error ? error.message : String(error);
+    console.warn(`Memory ${result.id} was not stored in layer ${MemoryLayer[layer]}: ${message}`);
+    const failed = (result.metadata.failedLayers as string[] | undefined) ?? [];
+    result.metadata = { ...result.metadata, failedLayers: [...failed, MemoryLayer[layer]] };
   }
 
   /**
