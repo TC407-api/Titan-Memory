@@ -17,7 +17,7 @@ module.exports = {
     }],
     // Jest runs CommonJS. Transform the ESM-only dependencies it loads.
     // The built application uses Node's native module loader.
-    'node_modules[\\\\/](chokidar|readdirp|uuid)[\\\\/].+\\.js$': ['ts-jest', {
+    'node_modules[\\\\/](chokidar|readdirp|uuid|jose)[\\\\/].+\\.js$': ['ts-jest', {
       tsconfig: {
         allowJs: true,
         module: 'commonjs',
@@ -29,7 +29,7 @@ module.exports = {
       diagnostics: false,
     }],
   },
-  transformIgnorePatterns: ['node_modules[\\\\/](?!(chokidar|readdirp|uuid)[\\\\/])'],
+  transformIgnorePatterns: ['node_modules[\\\\/](?!(chokidar|readdirp|uuid|jose)[\\\\/])'],
   extensionsToTreatAsEsm: ['.ts'],
   collectCoverageFrom: [
     'src/**/*.ts',
