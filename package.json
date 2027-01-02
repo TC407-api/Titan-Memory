@@ -58,11 +58,11 @@
     "@types/node": "^20.0.0",
     "@types/uuid": "^9.0.0",
     "@types/ws": "^8.18.2",
-    "@typescript-eslint/eslint-plugin": "^8.77.0",
+    "@typescript-eslint/eslint-plugin": "^8.79.0",
     "@typescript-eslint/parser": "^8.57.1",
     "eslint": "^10.17.0",
     "jest": "^30.5.2",
-    "ts-jest": "^29.4.15",
+    "ts-jest": "^29.4.16",
     "typescript": "^5.8.0"
   },
   "engines": {
